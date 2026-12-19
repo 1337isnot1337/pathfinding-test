@@ -1,139 +1,154 @@
-use petgraph::algo::dijkstra;
-use petgraph::dot::Dot;
-use petgraph::graph::{NodeIndex, UnGraph};
-use petgraph::{Graph, Undirected};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{self, BufRead, Write};
-use std::path::Path;
 
+struct Graph {
+    labels: Vec<String>,
+    neighbors: Vec<Vec<usize>>,
+    edges: usize,
+}
 
-fn main() {
-    let (label_map, graph) = nodes_edges();
-    let (start_label, end_label) = get_start_end();
-
-    if let (Some(&start_index), Some(&end_index)) =
-        (label_map.get(&start_label), label_map.get(&end_label))
-    {
-        let shortest_path_map: HashMap<NodeIndex, usize> =
-            dijkstra(&graph, start_index, Some(end_index), |_| 1);
-        println!("shortest path map{shortest_path_map:?}");
-        let mut path: Vec<NodeIndex> = Vec::new();
-        let mut current_index: NodeIndex = end_index;
-
-        // reverse tracking from the end node to the start node
-        while current_index != start_index {
-            println!("cur{current_index:?}");
-            println!("star{start_index:?}");
-            path.push(current_index);
-            if let Some(next) = shortest_path_map.get(&current_index) {
-                if *next == current_index.index() {
-                    eprintln!("Error: cycle detected or path reconstruction failed.");
-                    break;
+impl Graph {
+    fn read(nodes: impl BufRead, edges: impl BufRead, dot: bool) -> io::Result<Self> {
+        let mut ids = HashMap::new();
+        let mut labels = Vec::new();
+        if dot {
+            println!("graph {{");
+        }
+        for line in nodes.lines() {
+            let line = line?;
+            let mut fields = line.split_whitespace();
+            if let (Some(id), Some(label), None) = (fields.next(), fields.next(), fields.next()) {
+                let index = labels.len();
+                ids.insert(id.to_owned(), index);
+                labels.push(label.to_owned());
+                if dot {
+                    println!("    {index} [label={label:?}];");
                 }
-                current_index = NodeIndex::new(*next);
             } else {
-                eprintln!("No valid path found from {start_label} to {end_label}.");
-                break;
+                eprintln!("Invalid node line format: {line}");
             }
         }
 
-        if current_index == start_index {
-            path.push(start_index);
-            path.reverse();
+        let mut neighbors = vec![Vec::new(); labels.len()];
+        let mut count = 0;
+        for line in edges.lines() {
+            let line = line?;
+            let mut fields = line.split_whitespace();
+            let (Some(a), Some(b), Some(label), None) =
+                (fields.next(), fields.next(), fields.next(), fields.next())
+            else {
+                eprintln!("Invalid edge line format: {line}");
+                continue;
+            };
+            let (Some(&u), Some(&v)) = (ids.get(a), ids.get(b)) else {
+                eprintln!("Node index not found for edge: {a} - {b}");
+                continue;
+            };
+            neighbors[u].push(v);
+            neighbors[v].push(u);
+            count += 1;
+            if dot {
+                println!("    {u} -- {v} [label={label:?}];");
+            }
+        }
+        if dot {
+            println!("}}");
+        }
+        Ok(Self {
+            labels,
+            neighbors,
+            edges: count,
+        })
+    }
 
-            let path_labels: Vec<String> = path
-                .iter()
-                .map(|&node_index| graph.node_weight(node_index).unwrap().clone())
-                .collect();
-            println!(
-                "Shortest path from {} to {}: {}",
-                start_label,
-                end_label,
-                path_labels.join(" -> ")
-            );
+    // Every edge costs one step. First discovery gives a shortest path.
+    fn shortest_path(&self, start: usize, end: usize) -> Option<Vec<&str>> {
+        let mut parent = vec![None; self.labels.len()];
+        parent[start] = Some(start);
+        let mut queue = VecDeque::from([start]);
+        while let Some(node) = queue.pop_front() {
+            if node == end {
+                let mut path = vec![self.labels[end].as_str()];
+                let mut current = end;
+                while current != start {
+                    current = parent[current]?;
+                    path.push(&self.labels[current]);
+                }
+                path.reverse();
+                return Some(path);
+            }
+            for &next in &self.neighbors[node] {
+                if parent[next].is_none() {
+                    parent[next] = Some(node);
+                    queue.push_back(next);
+                }
+            }
+        }
+        None
+    }
+}
+
+fn main() -> io::Result<()> {
+    let dot = std::env::args().any(|arg| arg == "--dot");
+    let graph = Graph::read(
+        io::BufReader::new(File::open("nodes.txt")?),
+        io::BufReader::new(File::open("edges.txt")?),
+        dot,
+    )?;
+    if dot {
+        return Ok(());
+    }
+    println!("Number of nodes: {}", graph.labels.len());
+    println!("Number of edges: {}", graph.edges);
+
+    let mut start = String::new();
+    let mut end = String::new();
+    print!("Enter start label: ");
+    io::stdout().flush()?;
+    io::stdin().read_line(&mut start)?;
+    print!("Enter end label: ");
+    io::stdout().flush()?;
+    io::stdin().read_line(&mut end)?;
+    let (start, end) = (start.trim(), end.trim());
+    let index = |name: &str| graph.labels.iter().rposition(|label| label == name);
+    if let (Some(from), Some(to)) = (index(start), index(end)) {
+        if let Some(path) = graph.shortest_path(from, to) {
+            println!("Shortest path from {start} to {end}: {}", path.join(" -> "));
         } else {
-            println!("No valid path could be reconstructed.");
+            eprintln!("No valid path found from {start} to {end}.");
         }
     } else {
         eprintln!("Invalid start or end label.");
     }
+    Ok(())
 }
 
-fn get_start_end() -> (String, String) {
-    let mut start_label: String = String::new();
-    let mut end_label: String = String::new();
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    print!("Enter start label: ");
-    io::stdout().flush().unwrap();
-    io::stdin().read_line(&mut start_label).unwrap();
-    let start_label: String = start_label.trim().to_owned();
-
-    print!("Enter end label: ");
-    io::stdout().flush().unwrap();
-    io::stdin().read_line(&mut end_label).unwrap();
-    let end_label: String = end_label.trim().to_owned();
-    (start_label, end_label)
-}
-fn nodes_edges() -> (
-    HashMap<String, NodeIndex>,
-    Graph<String, String, Undirected>,
-) {
-    let mut graph: petgraph::Graph<String, String, petgraph::Undirected> =
-        UnGraph::<String, String>::with_capacity(4, 4);
-    let mut node_map: HashMap<String, NodeIndex> = HashMap::new();
-    let mut label_map: HashMap<String, NodeIndex> = HashMap::new();
-    let mut edge_labels: HashMap<(NodeIndex, NodeIndex), String> = HashMap::new();
-
-    println!("Reading nodes from file...");
-    for line in read_lines("nodes.txt").unwrap() {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() == 2 {
-            let (node_value, node_name) = (parts[0].to_string(), parts[1].to_string());
-            let node_index = graph.add_node(node_name.clone());
-            node_map.insert(node_value.clone(), node_index);
-            label_map.insert(node_name.clone(), node_index);
-            println!("Added node: {node_value} with index: {node_index:?}");
-        } else {
-            eprintln!("Invalid node line format: {line}");
-        }
+    #[test]
+    fn bundled_graph_has_one_undirected_edge() {
+        let g = Graph::read(
+            &include_bytes!("../nodes.txt")[..],
+            &include_bytes!("../edges.txt")[..],
+            false,
+        )
+        .unwrap();
+        assert_eq!(g.edges, 1);
+        assert_eq!(g.neighbors, [vec![1], vec![0]]);
+        assert_eq!(g.shortest_path(0, 1).unwrap(), ["ELA", "Math"]);
+        assert_eq!(g.shortest_path(1, 0).unwrap(), ["Math", "ELA"]);
     }
 
-    println!("Reading edges from file...");
-    for line in read_lines("edges.txt").unwrap() {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() == 3 {
-            let (node1, node2, edge_label) = (
-                parts[0].to_string(),
-                parts[1].to_string(),
-                parts[2].to_string(),
-            );
-
-            if let (Some(&index1), Some(&index2)) = (node_map.get(&node1), node_map.get(&node2)) {
-                graph.add_edge(index1, index2, edge_label.clone());
-                graph.add_edge(index2, index1, edge_label.clone());
-                edge_labels.insert((index1, index2), edge_label.clone());
-                edge_labels.insert((index2, index1), edge_label.clone());
-                println!("Added edge between: {node1} and {node2} with label: {edge_label}");
-            } else {
-                eprintln!("Node index not found for edge: {node1} - {node2}");
-            }
-        } else {
-            eprintln!("Invalid edge line format: {line}");
-        }
+    #[test]
+    fn paths_follow_predecessors_even_when_distances_are_not_node_indices() {
+        let nodes = b"9 Island\n3 End\n14 Start\n6 Via\n1 A\n8 B\n";
+        let edges = b"14 1 a\n1 8 b\n8 3 c\n14 6 d\n6 3 e\n6 6 loop\n14 6 parallel\n";
+        let g = Graph::read(&nodes[..], &edges[..], false).unwrap();
+        assert_eq!(g.shortest_path(2, 1).unwrap(), ["Start", "Via", "End"]);
+        assert_eq!(g.shortest_path(2, 2).unwrap(), ["Start"]);
+        assert_eq!(g.shortest_path(2, 0), None);
     }
-
-    println!("Number of nodes: {}", graph.node_count());
-    println!("Number of edges: {}", graph.edge_count());
-
-    let dot_output: String = Dot::new(&graph).to_string();
-    println!("{dot_output}");
-    (label_map, graph)
-}
-fn read_lines<P>(filename: P) -> io::Result<impl Iterator<Item = String>>
-where
-    P: AsRef<Path>,
-{
-    let file = File::open(filename)?;
-    Ok(io::BufReader::new(file).lines().map_while(Result::ok))
 }
